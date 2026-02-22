@@ -13,8 +13,43 @@ end)
 
 local parse_language_string = babelfish.parse_language_string
 
+local remote_recipients = {}
+local on_chat_message_callbacks = {}
+
+-- For message ids
+local msgcounter = 0
+
+function babelfish.register_remote_recipient(bridgeid, def)
+    -- Intentionally add prefix with a dissallowed character in order to avoid
+    -- conflicts with player names
+    bridgeid = "remote#" .. bridgeid
+
+    if remote_recipients[bridgeid] ~= nil then
+        return false
+    end
+    remote_recipients[bridgeid] = def
+
+    if def.on_chat_message then
+        table.insert(on_chat_message_callbacks, def.on_chat_message)
+        remote_recipients[bridgeid].on_chat_message = nil
+    end
+    return true
+end
+
 local dosend
-local function process(name, message, channel)
+local function process(name, message, channel, remote_label)
+    local msgid = msgcounter
+    -- TODO: handle overflow
+    msgcounter = msgcounter + 1
+    for _, func in ipairs(on_chat_message_callbacks) do
+        if func(name, message, msgid, channel, remote_label) then
+            -- The message is considered handled,
+            -- just like in core.register_on_chat_message
+            return true
+        end
+    end
+
+    local is_remote = remote_label ~= nil
     message = " " .. message .. " "
     local tstart, tend, language_string = string.find(message, "%s%%([a-zA-Z-_:,]+)%s")
     local targetlangs, source = {}, "auto"
@@ -23,20 +58,30 @@ local function process(name, message, channel)
         targetphrase = (string.sub(message, 1, tstart - 1) .. string.sub(message, tend + 1)):trim()
         targetlangs, source = parse_language_string(language_string)
         if not targetlangs then
-            return core.chat_send_player(name, source)
+            if is_remote then
+                -- TODO: notify bridge about failure?
+                return
+            else
+                return core.chat_send_player(name, source)
+            end
         end
 
         for _, targetlang in ipairs(targetlangs) do
             babelfish.translate(source, targetlang, targetphrase,
                 function(succeed, translated, detected_sourcelang)
                     if not succeed then
+                        if is_remote then
+                            core.log("warning", "[babelfish_chat] Could not translate message: " .. translated)
+                            -- TODO: notify bridge about failure?
+                            return
+                        end
                         if core.get_player_by_name(name) then
                             return core.chat_send_player(name, S("Could not translate message: @1", translated))
                         end
                         return
                     end
 
-                    return dosend(name, translated, detected_sourcelang or source, targetlang, channel)
+                    return dosend(remote_label or name, translated, detected_sourcelang or source, targetlang, channel, msgid)
                 end)
         end
     end
@@ -45,14 +90,24 @@ local function process(name, message, channel)
         local targets = {}
 
         for _, player in ipairs(core.get_connected_players()) do
-            if player:get_player_name() ~= name
+            if is_remote or player:get_player_name() ~= name
                 and player:get_meta():get_int("babelfish:disable_active_translation") == 0 then
                 local lang = babelfish.get_player_preferred_language(player:get_player_name())
                 if lang and table.indexof(targetlangs, lang) == -1 then
-                    targets[lang] = targets[lang] or {}
-                    table.insert(targets[lang], player:get_player_name())
+                    targets[lang] = targets[lang] or {real = {}, remote = {}}
+                    table.insert(targets[lang].real, player:get_player_name())
                 end
             end
+        end
+
+        for rname, rdef in pairs(remote_recipients) do
+        	if not is_remote or rname ~= name then
+	            local lang = rdef.get_preferred_language()
+	            if lang and table.indexof(targetlangs, lang) == -1 then
+	                targets[lang] = targets[lang] or {real = {}, remote = {}}
+	                table.insert(targets[lang].remote, rdef.send)
+	            end
+	        end
         end
 
         for lang, players in pairs(targets) do
@@ -62,7 +117,12 @@ local function process(name, message, channel)
                     return
                 end
 
-                for _, tname in ipairs(players) do
+                for _, tname in ipairs(players.remote) do
+                    -- TODO: channel?
+                    tname(name, detected or source, lang, translated, msgid)
+                end
+
+                for _, tname in ipairs(players.real) do
                     if core.get_player_by_name(tname) then
                         local tmessage = string.format(format_base, detected or source, lang, translated)
                         if channel then
@@ -74,7 +134,7 @@ local function process(name, message, channel)
                             beerchat.execute_callbacks("before_send", tname, tmessage, data)
                             tmessage = data.message or tmessage
                         else
-                            tmessage = core.format_chat_message(name, tmessage)
+                            tmessage = core.format_chat_message(remote_label or name, tmessage)
                         end
                         core.chat_send_player(tname, tmessage)
                     end
@@ -82,6 +142,12 @@ local function process(name, message, channel)
             end)
         end
     end
+end
+
+function babelfish.send_remote_message(bridgeid, label, message, channel)
+    -- Intentionally add prefix with a dissallowed character in order to avoid
+    -- conflicts with player names
+    process("remote#" .. bridgeid, message, channel, label)
 end
 
 local function do_bb(name, param, sendfunc)
@@ -155,7 +221,10 @@ if core.global_exists("beerchat") then
         end,
     })
 else
-    dosend = function(name, translated, sourcelang, targetlang)
+    dosend = function(name, translated, sourcelang, targetlang, msgid)
+        for _, r in pairs(remote_recipients) do
+            r.send(name, sourcelang, targetlang, translated, msgid)
+        end
         return core.chat_send_all(core.format_chat_message(name,
             string.format(format_base, sourcelang, targetlang, translated)))
     end
